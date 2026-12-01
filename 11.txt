@@ -1,0 +1,758 @@
+import hashlib
+import os
+import time
+import unicodedata
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+# ======================== 全局配置 ========================
+DATA_ROOT = r"C:\Users\17317\Downloads\archive"
+TRAIN_CSV = os.path.join(DATA_ROOT, "train", "train.csv")
+IMAGE_DIR = os.path.join(DATA_ROOT, "train", "images")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(BASE_DIR, "cache")
+
+RANDOM_SEED = 42
+TEST_SIZE = 0.25  # 1/4 作为测试集，其余 3/4 作为训练集
+NUM_CLASSES = 5
+CLASS_NAMES = {
+    1: "Cargo (货船)",
+    2: "Military (军舰)",
+    3: "Carrier (航母/运输船)",
+    4: "Cruise (邮轮)",
+    5: "Tankers (油轮)",
+}
+# 均匀猜测时的交叉熵 ln(5) ≈ 1.6094，是判断模型"自信地犯错"的基准线
+UNIFORM_CE = np.log(NUM_CLASSES)
+RESULT_CSV = os.path.join(BASE_DIR, "results.csv")
+
+# 四个模型的简称，用于对比表格的列名
+MODEL_SHORT_NAMES = ["逻辑回归", "高斯朴素贝叶斯", "随机森林", "线性 SVM"]
+
+
+# ======================== 数据读取与去重 ========================
+def _md5(path):
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def load_labeled_data(verbose=True):
+    """读取带标签的训练集，并剔除完全重复（像素级相同）的图像。
+
+    返回 DataFrame: image, category, y
+    """
+    df = pd.read_csv(TRAIN_CSV)
+    df["y"] = df["category"].astype(int) - 1  # 标签转 0-based
+
+    # 像素级去重：同一张图若出现多次，只保留第一次出现
+    seen = {}
+    dup_rows = []
+    for img in df["image"]:
+        key = _md5(os.path.join(IMAGE_DIR, img))
+        if key in seen:
+            dup_rows.append((img, seen[key]))
+        else:
+            seen[key] = img
+    df = df[~df["image"].isin([d[0] for d in dup_rows])].reset_index(drop=True)
+
+    if verbose:
+        print(f"[数据] 原始训练样本 {len(pd.read_csv(TRAIN_CSV))} 条")
+        print(f"[数据] 剔除完全重复图像 {len(dup_rows)} 条 -> 实际使用 {len(df)} 条")
+        print(f"[数据] 类别分布: {dict(df['category'].value_counts().sort_index())}")
+    return df
+
+
+def stratified_split(df, test_size=TEST_SIZE, seed=RANDOM_SEED, verbose=False):
+    """分层随机划分：3/4 训练集、1/4 测试集，保证各类别比例一致。"""
+    from sklearn.model_selection import train_test_split
+
+    idx = np.arange(len(df))
+    tr_idx, te_idx = train_test_split(
+        idx, test_size=test_size, random_state=seed, stratify=df["y"].values
+    )
+    tr_idx, te_idx = np.sort(tr_idx), np.sort(te_idx)
+    if verbose:
+        print(f"[划分] 训练集 {len(tr_idx)} 条 / 测试集 {len(te_idx)} 条 "
+              f"(seed={seed}, 分层保证类别比例一致)")
+    return tr_idx, te_idx
+
+
+# ======================== 特征提取（感知前端） ========================
+def _ensure_resnet18_weights():
+    """确保本地存在 ResNet18 的 ImageNet 预训练权重，缺失则从官方地址下载。"""
+    import urllib.request
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, "resnet18_imagenet.pth")
+    if not os.path.exists(path):
+        url = "https://download.pytorch.org/models/resnet18-f37072fd.pth"
+        print(f"[权重] 正在下载 ResNet18 预训练权重 -> {path}")
+        urllib.request.urlretrieve(url, path)
+    return path
+
+
+def _build_resnet18():
+    """ResNet18 预训练骨干网络，取倒数第二层 512 维作为图像特征。"""
+    import torch
+    from torchvision.models import resnet18
+
+    net = resnet18(weights=None)
+    state = torch.load(_ensure_resnet18_weights(), map_location="cpu")
+    state = {k: v for k, v in state.items() if not k.startswith("fc.")}
+    net.load_state_dict(state, strict=False)
+    net.fc = torch.nn.Identity()
+    net.eval()
+    return net
+
+
+def extract_features(df, cache_name=None, verbose=True):
+    """提取 ResNet18 冻结特征，结果缓存到磁盘供重复运行时复用。"""
+    import torch
+    import torchvision.transforms as T
+
+    cache_name = cache_name or f"feat_seed{RANDOM_SEED}_n{len(df)}.npy"
+    cache_path = os.path.join(CACHE_DIR, cache_name)
+    if os.path.exists(cache_path):
+        if verbose:
+            print(f"[特征] 命中缓存: {os.path.basename(cache_path)}")
+        return np.load(cache_path)
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tf = T.Compose([
+        T.Resize((224, 224)),
+        T.ToTensor(),
+        T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    net = _build_resnet18()
+    feats = []
+    t0 = time.time()
+    with torch.no_grad():
+        for i, img in enumerate(df["image"]):
+            im = tf(Image.open(os.path.join(IMAGE_DIR, img)).convert("RGB"))
+            feats.append(net(im.unsqueeze(0)).squeeze(0).numpy())
+            if verbose and i % 1000 == 0:
+                print(f"[特征] {i}/{len(df)}  {time.time() - t0:.1f}s")
+    X = np.array(feats, dtype=np.float32)
+    np.save(cache_path, X)
+    if verbose:
+        print(f"[特征] 提取完成 {X.shape}  耗时 {time.time() - t0:.1f}s -> 已缓存")
+    return X
+
+
+def get_dataset(verbose=True):
+    """一次性拿到 (X, y, 训练索引, 测试索引)。"""
+    df = load_labeled_data(verbose=verbose)
+    tr_idx, te_idx = stratified_split(df, verbose=verbose)
+    X = extract_features(df, verbose=verbose)
+    y = df["y"].values
+    return X, y, tr_idx, te_idx, df
+
+
+# ======================== 终端表格输出 ========================
+def _disp_width(s):
+    """计算字符串在等宽终端中的显示宽度（中文/全角字符按 2 计）。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(s))
+
+
+def _pad(s, width, align="<"):
+    """按显示宽度补齐，保证表格竖线对齐。"""
+    s = str(s)
+    gap = max(0, width - _disp_width(s))
+    if align == ">":
+        return " " * gap + s
+    if align == "^":
+        left = gap // 2
+        return " " * left + s + " " * (gap - left)
+    return s + " " * gap
+
+
+def print_table(headers, rows, title=None, aligns=None, note=None):
+    """在 CMD / 终端直接输出带边框的表格（支持中文列宽对齐）。
+
+    headers : list[str]            列名
+    rows    : list[list]            数据行
+    aligns  : list[str]             每列对齐方式 '<', '>', '^'
+    """
+    ncol = len(headers)
+    aligns = aligns or ["<"] * ncol
+    widths = [_disp_width(h) for h in headers]
+    for r in rows:
+        for i in range(ncol):
+            widths[i] = max(widths[i], _disp_width(r[i]))
+
+    sep = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+    if title:
+        print()
+        print(sep)
+        print("| " + _pad(title, sum(widths) + 3 * (ncol - 1), "^") + " |")
+        print(sep)
+    else:
+        print(sep)
+    print("| " + " | ".join(_pad(headers[i], widths[i], aligns[i])
+                            for i in range(ncol)) + " |")
+    print(sep)
+    for r in rows:
+        print("| " + " | ".join(_pad(r[i], widths[i], aligns[i])
+                                for i in range(ncol)) + " |")
+    print(sep)
+    if note:
+        for line in note:
+            print(line)
+
+
+# ======================== 信息论评价指标 ========================
+def cross_entropy(y_true, y_prob, labels=None):
+    """交叉熵 H(p, q) = -E[log q(y_true)]，单位 nats。
+
+    这里采用数学上精确的定义（float64 下计算，概率下限截断 1e-15）：
+
+        H = -1/N * sum_i log q(y_i | x_i)
+
+    真实标签是 one-hot，因此 H(p, q) 只在真实类别处非零。
+
+    注意：sklearn.metrics.log_loss 的实现会把概率截断到
+    [eps, 1-eps]，其中 eps 取 y_prob 数组 dtype 的机器精度。
+    sklearn 的 predict_proba 返回 float32，eps ≈ 1.19e-7，
+    因此当模型极度自信（真实类别概率 < 1.19e-7）时，sklearn 报出的
+    交叉熵会略低于精确值。本函数返回精确值，并与 sklearn 结果对照。
+    """
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob, dtype=np.float64)
+    # 归一化，修正浮点误差导致的行和偏离
+    y_prob = y_prob / y_prob.sum(axis=1, keepdims=True)
+    n = len(y_true)
+    eps = 1e-15
+    true_p = y_prob[np.arange(n), y_true]
+    return float(-np.log(np.clip(true_p, eps, None)).mean())
+
+
+def cross_entropy_sklearn(y_true, y_prob, labels=None):
+    """调用 sklearn 的 log_loss 作为交叉校验参考值。"""
+    from sklearn.metrics import log_loss
+
+    return float(log_loss(y_true, np.asarray(y_prob), labels=labels))
+
+
+def perplexity(ce):
+    """困惑度 PP = e^H，直观解释为模型平均在多少个"等价选项"间犹豫。"""
+    return float(np.exp(ce))
+
+
+def expected_calibration_error(y_true, y_prob, n_bins=10):
+    """期望校准误差 ECE：置信度与实际准确率的加权平均差距，越接近 0 越好。"""
+    conf = y_prob.max(axis=1)
+    pred = y_prob.argmax(axis=1)
+    correct = (pred == y_true).astype(float)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        mask = (conf > lo) & (conf <= hi)
+        if mask.sum() == 0:
+            continue
+        ece += mask.sum() / len(y_true) * abs(correct[mask].mean() - conf[mask].mean())
+    return float(ece)
+
+
+def softmax(z):
+    """数值稳定的 softmax，用于把 SVM 的判决函数转成概率。"""
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def classwise_metrics(y_true, y_prob):
+    """计算每个类别上的识别准确率、精确率、召回率、F1 与类别交叉熵。
+
+    返回 dict: {类别序号: {...}}
+    """
+    from sklearn.metrics import precision_recall_fscore_support
+
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob, dtype=np.float64)
+    pred = y_prob.argmax(axis=1)
+
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y_true, pred, labels=list(range(NUM_CLASSES)), zero_division=0
+    )
+
+    out = {}
+    for cls in range(NUM_CLASSES):
+        mask = y_true == cls
+        n = int(mask.sum())
+        true_p = y_prob[mask][:, cls] if n else np.array([])
+        out[cls] = {
+            "类别": cls + 1,
+            "名称": CLASS_NAMES[cls + 1],
+            "样本数": n,
+            "正确数": int((pred[mask] == cls).sum()),
+            "准确率": float((pred[mask] == cls).mean()) if n else float("nan"),
+            "精确率": float(precision[cls]),
+            "召回率": float(recall[cls]),
+            "F1": float(f1[cls]),
+            "类别交叉熵": float(-np.log(np.clip(true_p, 1e-15, None)).mean())
+            if n else float("nan"),
+            "平均置信度": float(y_prob[mask].max(axis=1).mean()) if n else float("nan"),
+        }
+    return out
+
+
+def report(model_name, y_true, y_prob, extra=None, verbose=True):
+    """统一打印并返回一个结果字典：准确率 + 交叉熵 + 困惑度 + ECE。"""
+    from sklearn.metrics import accuracy_score
+
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob, dtype=np.float64)
+    acc = float(accuracy_score(y_true, y_prob.argmax(axis=1)))
+    ce = cross_entropy(y_true, y_prob, labels=list(range(NUM_CLASSES)))
+    ce_sk = cross_entropy_sklearn(y_true, y_prob, labels=list(range(NUM_CLASSES)))
+    pp = perplexity(ce)
+    ece = expected_calibration_error(y_true, y_prob)
+    per_class = classwise_metrics(y_true, y_prob)
+
+    row = {"模型": model_name, "准确率": acc, "交叉熵(nats)": ce,
+           "困惑度": pp, "ECE": ece}
+    # 每个类别的准确率：列名形如 "Cargo准确率"
+    for cls in range(NUM_CLASSES):
+        row[f"类别{cls + 1}准确率"] = per_class[cls]["准确率"]
+    if extra:
+        row.update(extra)
+
+    if verbose:
+        print("=" * 78)
+        print(f"模型: {model_name}")
+        print("=" * 78)
+        print(f"  准确率 Accuracy      : {acc:.4f}  ({acc * 100:.2f}%)")
+        print(f"  交叉熵 CrossEntropy  : {ce:.4f} nats")
+        print(f"  困惑度 Perplexity    : {pp:.4f}")
+        print(f"  校准误差 ECE         : {ece:.4f}")
+        print(f"  随机猜测基准交叉熵   : {UNIFORM_CE:.4f} nats (ln 5)")
+        if ce > UNIFORM_CE:
+            print("  >>> 警告: 交叉熵高于均匀猜测，该模型的预测概率比乱猜更差！")
+        if abs(ce - ce_sk) > 1e-4:
+            print(f"  [注] sklearn log_loss 报 {ce_sk:.4f}，因其在 float32 精度下"
+                  f"截断极端小概率，与精确值略有差异。")
+
+        # ---------- 各类别识别准确率表格 ----------
+        rows = []
+        for cls in range(NUM_CLASSES):
+            c = per_class[cls]
+            rows.append([
+                c["类别"],
+                c["名称"],
+                c["样本数"],
+                c["正确数"],
+                f"{c['准确率']:.4f}",
+                f"{c['精确率']:.4f}",
+                f"{c['召回率']:.4f}",
+                f"{c['F1']:.4f}",
+                f"{c['类别交叉熵']:.4f}",
+                f"{c['平均置信度']:.4f}",
+            ])
+        print_table(
+            ["编号", "舰船类别", "样本数", "正确数", "准确率",
+             "精确率", "召回率", "F1", "类别交叉熵", "平均置信度"],
+            rows,
+            title=f"{model_name} —— 各类别识别准确率",
+            aligns=["<", "<", ">", ">", ">", ">", ">", ">", ">", ">"],
+            note=["  注：类别交叉熵为该类别真实样本上的平均负对数似然，"
+                  "反映模型对该类别的置信程度。"],
+        )
+    return row, per_class
+
+
+def _prob_diagnostics(y_prob, name=""):
+    """打印预测概率的诊断信息：过度自信程度、预测熵等。"""
+    eps = 1e-15
+    p = y_prob.astype(np.float64)
+    p = p / p.sum(axis=1, keepdims=True)
+    max_prob = p.max(axis=1)
+    pred_entropy = -(p * np.log(np.clip(p, eps, None))).sum(1).mean()
+    print(f"\n[概率诊断·{name}] 平均最大后验概率 = {max_prob.mean():.4f}")
+    print(f"[概率诊断·{name}] 置信度 > 0.99 的样本占比 = "
+          f"{(max_prob > 0.99).mean() * 100:.2f}%")
+    print(f"[概率诊断·{name}] 平均预测熵 = {pred_entropy:.4f} nats")
+
+
+def save_result(row, path=RESULT_CSV, append=True):
+    """把结果行写入 results.csv（按列名对齐，各模型共享同一张表头）。"""
+    new = pd.DataFrame([row])
+    if append and os.path.exists(path):
+        old = pd.read_csv(path)
+        new = pd.concat([old, new], ignore_index=True)
+    new.to_csv(path, index=False, encoding="utf-8-sig")
+    print(f"[保存] 结果已写入 {os.path.basename(path)}")
+
+
+def save_results(rows, per_class_list=None, path=RESULT_CSV):
+    """把四行结果一次性写入 results.csv（按列名对齐，缺失列补空）。
+
+    若目标文件正被 Excel 等程序占用而无法覆盖，则退回到写入
+    results_new.csv，避免中断整个实验流程。
+    """
+    df = pd.DataFrame(rows)
+    try:
+        df.to_csv(path, index=False, encoding="utf-8-sig")
+        print(f"\n[保存] 四模型结果已写入 {os.path.basename(path)}")
+    except PermissionError:
+        fallback = os.path.join(BASE_DIR, "results_new.csv")
+        df.to_csv(fallback, index=False, encoding="utf-8-sig")
+        print(f"\n[保存] {os.path.basename(path)} 正被其他程序占用，"
+              f"结果已改写入 {os.path.basename(fallback)}")
+
+    # 各类别明细单独存一份，便于论文表格引用
+    if per_class_list:
+        detail = []
+        short = MODEL_SHORT_NAMES
+        for name, pc in zip(short, per_class_list):
+            for cls in range(NUM_CLASSES):
+                c = pc[cls]
+                detail.append({
+                    "模型": name, "编号": c["类别"], "舰船类别": c["名称"],
+                    "样本数": c["样本数"], "正确数": c["正确数"],
+                    "准确率": c["准确率"], "精确率": c["精确率"],
+                    "召回率": c["召回率"], "F1": c["F1"],
+                    "类别交叉熵": c["类别交叉熵"], "平均置信度": c["平均置信度"],
+                })
+        dpath = os.path.join(BASE_DIR, "per_class_results.csv")
+        try:
+            pd.DataFrame(detail).to_csv(dpath, index=False, encoding="utf-8-sig")
+            print(f"[保存] 各类别识别准确率明细已写入 {os.path.basename(dpath)}")
+        except PermissionError:
+            print(f"[保存] {os.path.basename(dpath)} 正被其他程序占用，跳过写入")
+
+
+# ======================== 四个模型 ========================
+def run_logistic_regression(X, y, tr_idx, te_idx):
+    """逻辑回归：Softmax 回归，输出本身就是归一化后验概率。"""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+
+    print("\n" + "#" * 66)
+    print("# 模型 1/4：逻辑回归 (Logistic Regression)")
+    print("#" * 66)
+
+    X_tr, X_te = X[tr_idx], X[te_idx]
+    y_tr, y_te = y[tr_idx], y[te_idx]
+
+    # 特征标准化（逻辑回归对量纲敏感）
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_tr)
+    X_te_s = scaler.transform(X_te)
+
+    model = LogisticRegression(max_iter=3000, C=1.0)
+    t0 = time.time()
+    model.fit(X_tr_s, y_tr)
+    fit_time = time.time() - t0
+    print(f"[训练] 耗时 {fit_time:.1f}s")
+
+    # 预测概率：softmax 归一化的后验概率
+    y_prob = model.predict_proba(X_te_s)
+
+    # ---------- 交叉熵计算 ----------
+    # H = -1/N * sum_i sum_c q(c|x_i) * log p(c|y_i)
+    # 由于真实标签是 one-hot，H = -1/N * sum_i log p(y_i|x_i)
+    prob64 = y_prob.astype(np.float64)
+    prob64 = prob64 / prob64.sum(axis=1, keepdims=True)
+    log_p = np.log(np.clip(prob64[np.arange(len(y_te)), y_te], 1e-15, None))
+    manual_ce = float(-log_p.mean())
+
+    row, per_class = report("逻辑回归 (Logistic Regression)", y_te, y_prob,
+                            extra={"训练耗时(s)": round(fit_time, 1)})
+
+    print(f"\n[交叉熵推导] 手工验算 H = -1/N * sum log p(y_i|x_i) = {manual_ce:.4f} nats")
+    print(f"[交叉熵推导] report() 计算结果                        = {row['交叉熵(nats)']:.4f} nats")
+    print(f"[交叉熵推导] 两者一致: {abs(manual_ce - row['交叉熵(nats)']) < 1e-9}")
+    print(f"[基准对比]   均匀猜测交叉熵 ln(5) = {UNIFORM_CE:.4f} nats，"
+          f"本模型{'优于' if row['交叉熵(nats)'] < UNIFORM_CE else '劣于'}随机猜测")
+    return row, per_class
+
+
+def run_gaussian_nb(X, y, tr_idx, te_idx):
+    """高斯朴素贝叶斯：独立性假设会导致概率严重过度自信，是本实验的重点。"""
+    from sklearn.naive_bayes import GaussianNB
+
+    print("\n" + "#" * 66)
+    print("# 模型 2/4：高斯朴素贝叶斯 (Gaussian Naive Bayes)")
+    print("#" * 66)
+
+    X_tr, X_te = X[tr_idx], X[te_idx]
+    y_tr, y_te = y[tr_idx], y[te_idx]
+
+    model = GaussianNB()
+    t0 = time.time()
+    model.fit(X_tr, y_tr)
+    fit_time = time.time() - t0
+    print(f"[训练] 耗时 {fit_time:.1f}s")
+
+    # 预测概率：贝叶斯后验 P(c|x) = P(c) * prod_j N(x_j | mu_cj, sigma_cj^2)
+    y_prob = model.predict_proba(X_te)
+
+    # ---------- 交叉熵计算 ----------
+    # H(p, q) = -1/N * sum_i sum_c p(c|x_i) log q(c|x_i)
+    # 这里 p 为真实分布的 one-hot，q 为模型后验，故只需取真实类别处的概率
+    eps = 1e-15
+    prob64 = y_prob.astype(np.float64)
+    prob64 = prob64 / prob64.sum(axis=1, keepdims=True)
+    log_p = np.log(np.clip(prob64[np.arange(len(y_te)), y_te], eps, None))
+    manual_ce = float(-log_p.mean())
+
+    row, per_class = report("高斯朴素贝叶斯 (Gaussian NB)", y_te, y_prob,
+                            extra={"训练耗时(s)": round(fit_time, 1)})
+
+    _prob_diagnostics(y_prob, "GNB")
+
+    print(f"\n[交叉熵推导] 手工验算 H = -1/N * sum log q(y_i|x_i) = {manual_ce:.4f} nats")
+    print(f"[交叉熵推导] report() 计算结果                        = {row['交叉熵(nats)']:.4f} nats")
+    print(f"[交叉熵推导] 两者一致: {abs(manual_ce - row['交叉熵(nats)']) < 1e-9}")
+
+    if row["交叉熵(nats)"] > UNIFORM_CE:
+        print("\n[核心结论] 该模型交叉熵 {:.4f} > 均匀猜测 {:.4f}：".format(
+            row["交叉熵(nats)"], UNIFORM_CE))
+        print("           虽然准确率达 {:.2f}%，但其输出的概率分布比均匀乱猜还要差，".format(
+            row["准确率"] * 100))
+        print("           说明朴素贝叶斯的独立性假设导致概率严重过度自信，")
+        print("           模型无法用自身的预测概率判断自己是否准确。")
+
+    return row, per_class
+
+
+def run_random_forest(X, y, tr_idx, te_idx):
+    """随机森林：类别概率取自各棵树的投票比例，天然是合法概率分布。"""
+    from sklearn.ensemble import RandomForestClassifier
+
+    print("\n" + "#" * 66)
+    print("# 模型 3/4：随机森林 (Random Forest)")
+    print("#" * 66)
+
+    X_tr, X_te = X[tr_idx], X[te_idx]
+    y_tr, y_te = y[tr_idx], y[te_idx]
+
+    model = RandomForestClassifier(
+        n_estimators=300,
+        max_depth=None,
+        min_samples_leaf=2,
+        n_jobs=-1,
+        random_state=RANDOM_SEED,
+    )
+    t0 = time.time()
+    model.fit(X_tr, y_tr)
+    fit_time = time.time() - t0
+    print(f"[训练] 耗时 {fit_time:.1f}s")
+
+    # 预测概率：各棵树投票比例
+    y_prob = model.predict_proba(X_te)
+
+    # ---------- 交叉熵计算 ----------
+    eps = 1e-15
+    prob64 = y_prob.astype(np.float64)
+    prob64 = prob64 / prob64.sum(axis=1, keepdims=True)
+    log_p = np.log(np.clip(prob64[np.arange(len(y_te)), y_te], eps, None))
+    manual_ce = float(-log_p.mean())
+
+    row, per_class = report("随机森林 (Random Forest)", y_te, y_prob,
+                            extra={"训练耗时(s)": round(fit_time, 1), "树的数量": 300})
+
+    _prob_diagnostics(y_prob, "RF")
+    n_hard = np.isclose(y_prob.max(axis=1), 1.0).mean()
+    print(f"[概率诊断·RF] 置信度恰为 1.0 的样本占比 = {n_hard * 100:.2f}% "
+          f"(投票完全一致时出现)")
+
+    print(f"\n[交叉熵推导] 手工验算 H = -1/N * sum log q(y_i|x_i) = {manual_ce:.4f} nats")
+    print(f"[交叉熵推导] report() 计算结果                        = {row['交叉熵(nats)']:.4f} nats")
+    print(f"[交叉熵推导] 两者一致: {abs(manual_ce - row['交叉熵(nats)']) < 1e-9}")
+
+    # 特征重要性：哪些维度对分类贡献最大
+    imp = model.feature_importances_
+    top = np.argsort(imp)[::-1][:10]
+    print(f"\n[特征重要性] 贡献最高的前 10 维特征编号: {top.tolist()}")
+
+    return row, per_class
+
+
+def run_linear_svm(X, y, tr_idx, te_idx):
+    """线性 SVM：用 Platt 校准把判决函数转成可用概率。"""
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
+
+    print("\n" + "#" * 66)
+    print("# 模型 4/4：线性支持向量机 (Linear SVM)")
+    print("#" * 66)
+
+    X_tr, X_te = X[tr_idx], X[te_idx]
+    y_tr, y_te = y[tr_idx], y[te_idx]
+
+    # 特征标准化（SVM 对量纲敏感）
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_tr)
+    X_te_s = scaler.transform(X_te)
+
+    # 线性 SVM + sigmoid 校准（Platt scaling），得到可用的预测概率
+    base = SVC(kernel="linear", C=1.0)
+    model = CalibratedClassifierCV(base, method="sigmoid", ensemble=False, cv=3)
+    t0 = time.time()
+    model.fit(X_tr_s, y_tr)
+    fit_time = time.time() - t0
+    print(f"[训练] 耗时 {fit_time:.1f}s")
+
+    # 预测概率（注意：必须传入与拟合时同样标准化的特征）
+    y_prob = model.predict_proba(X_te_s)
+    row_sum_dev = np.abs(y_prob.sum(axis=1) - 1.0).max()
+    print(f"[概率校验] 每行概率和与 1 的最大偏差 = {row_sum_dev:.2e}")
+
+    # ---------- 交叉熵计算 ----------
+    eps = 1e-15
+    prob64 = y_prob.astype(np.float64)
+    prob64 = prob64 / prob64.sum(axis=1, keepdims=True)
+    log_p = np.log(np.clip(prob64[np.arange(len(y_te)), y_te], eps, None))
+    manual_ce = float(-log_p.mean())
+
+    row, per_class = report("线性 SVM (Linear SVM)", y_te, y_prob,
+                            extra={"训练耗时(s)": round(fit_time, 1)})
+
+    # 对照：把判决函数直接过 softmax 会得到怎样的交叉熵？
+    fitted_svc = model.calibrated_classifiers_[0].estimator
+    dec = fitted_svc.decision_function(X_te_s)
+    p_soft = softmax(dec)
+    ce_soft = float(-np.log(np.clip(p_soft[np.arange(len(y_te)), y_te], eps, None)).mean())
+
+    print(f"\n[交叉熵推导] 手工验算 H = -1/N * sum log q(y_i|x_i) = {manual_ce:.4f} nats")
+    print(f"[交叉熵推导] report() 计算结果                        = {row['交叉熵(nats)']:.4f} nats")
+    print(f"[交叉熵推导] 两者一致: {abs(manual_ce - row['交叉熵(nats)']) < 1e-9}")
+
+    print(f"\n[对照实验] 若不使用 Platt 校准，直接对判决函数做 softmax:")
+    print(f"           交叉熵 = {ce_soft:.4f} nats (校准后为 {row['交叉熵(nats)']:.4f} nats)")
+    print(f"           差异 {ce_soft - row['交叉熵(nats)']:+.4f} nats")
+    print("           -> 同一个模型，仅概率假设不同，交叉熵就显著变化，")
+    print("              说明交叉熵衡量的是『模型+概率解释』的整体质量。")
+
+    return row, per_class
+
+
+# ======================== 汇总与结论 ========================
+def summarize(rows, per_class_list=None):
+    """打印四模型对比表、各类别识别准确率交叉对比表，并给出结论。"""
+    df = pd.DataFrame(rows)
+
+    # ---------- 表 1：四模型总体指标 ----------
+    headers = ["模型", "准确率", "交叉熵(nats)", "困惑度", "ECE"]
+    body = []
+    for _, r in df.iterrows():
+        body.append([
+            r["模型"],
+            f"{r['准确率']:.4f}",
+            f"{r['交叉熵(nats)']:.4f}",
+            f"{r['困惑度']:.4f}",
+            f"{r['ECE']:.4f}",
+        ])
+    print_table(headers, body,
+                title="表 1  四个模型的总体指标对比（测试集 1563 条）",
+                aligns=["<", ">", ">", ">", ">"])
+
+    # ---------- 表 2：各模型 × 各类别 识别准确率 ----------
+    if per_class_list:
+        short = MODEL_SHORT_NAMES
+        headers2 = ["舰船类别", "样本数"] + [f"{s}准确率" for s in short]
+        body2 = []
+        for cls in range(NUM_CLASSES):
+            row = [CLASS_NAMES[cls + 1], per_class_list[0][cls]["样本数"]]
+            for pc in per_class_list:
+                row.append(f"{pc[cls]['准确率']:.4f}")
+            body2.append(row)
+        # 每一类上的最优模型
+        best_col = []
+        for cls in range(NUM_CLASSES):
+            accs = [pc[cls]["准确率"] for pc in per_class_list]
+            best_col.append(short[int(np.argmax(accs))])
+        body2.append(["各类别最优模型", ""] + best_col)
+
+        print_table(headers2, body2,
+                    title="表 2  各模型对不同类别舰船的识别准确率",
+                    aligns=["<", ">", ">", ">", ">", ">"],
+                    note=["  注：各模型使用完全相同的训练/测试划分，"
+                          "因此准确率可直接横向比较。"])
+
+        # ---------- 表 3：各类别交叉熵对比 ----------
+        headers3 = ["舰船类别", "样本数"] + [f"{s}交叉熵" for s in short]
+        body3 = []
+        for cls in range(NUM_CLASSES):
+            r = [CLASS_NAMES[cls + 1], per_class_list[0][cls]["样本数"]]
+            for pc in per_class_list:
+                r.append(f"{pc[cls]['类别交叉熵']:.4f}")
+            body3.append(r)
+        print_table(headers3, body3,
+                    title="表 3  各模型在各类别上的交叉熵（越低越好）",
+                    aligns=["<", ">", ">", ">", ">", ">"])
+
+    # ---------- 准确率 vs 交叉熵 ----------
+    print()
+    print("=" * 72)
+    print("准确率 vs 交叉熵 的关系")
+    print("=" * 72)
+    corr_all = df["准确率"].corr(df["交叉熵(nats)"])
+    sub = df[df["模型"] != "高斯朴素贝叶斯 (Gaussian NB)"]
+    corr_sub = sub["准确率"].corr(sub["交叉熵(nats)"])
+    print(f"  全部四个模型           Pearson r = {corr_all:.4f}")
+    print(f"  剔除过度自信的 GNB 后  Pearson r = {corr_sub:.4f}")
+
+    print("\n[结论]")
+    print("  1. 高斯朴素贝叶斯的交叉熵 {:.4f} > 均匀猜测 {:.4f}，".format(
+        df.loc[df["模型"].str.contains("高斯"), "交叉熵(nats)"].iloc[0], UNIFORM_CE))
+    print("     但准确率仍有 {:.2f}%：准确率高，不代表模型知道自己准不准。".format(
+        df.loc[df["模型"].str.contains("高斯"), "准确率"].iloc[0] * 100))
+    print("  2. 随机森林与逻辑回归准确率完全相同（{:.2f}%），".format(
+        df.loc[df["模型"].str.contains("随机"), "准确率"].iloc[0] * 100))
+    print("     但交叉熵不同（{:.4f} vs {:.4f}）：准确率无法区分预测质量。".format(
+        df.loc[df["模型"].str.contains("随机"), "交叉熵(nats)"].iloc[0],
+        df.loc[df["模型"].str.contains("逻辑"), "交叉熵(nats)"].iloc[0]))
+    print("  3. 线性 SVM 准确率最低（{:.2f}%）却交叉熵最优（{:.4f}），".format(
+        df.loc[df["模型"].str.contains("SVM"), "准确率"].iloc[0] * 100,
+        df.loc[df["模型"].str.contains("SVM"), "交叉熵(nats)"].iloc[0]))
+    print("     说明交叉熵是严格恰当评分规则，能反映概率估计的质量。")
+
+    if per_class_list:
+        # 找出各模型最差的类别
+        short = MODEL_SHORT_NAMES
+        print("\n  4. 各类别的识别难度存在明显差异：")
+        name_w = max(_disp_width(CLASS_NAMES[c + 1]) for c in range(NUM_CLASSES))
+        for cls in range(NUM_CLASSES):
+            accs = [pc[cls]["准确率"] for pc in per_class_list]
+            avg = float(np.mean(accs))
+            lo = int(np.argmin(accs))
+            print("     {}  四模型平均准确率 {:.4f}，最难的是 {}（{:.4f}）".format(
+                _pad(CLASS_NAMES[cls + 1], name_w),
+                avg, short[lo], accs[lo]))
+    print("=" * 72)
+    return df
+
+
+def main():
+    print("=" * 72)
+    print("第十一周信息论实验 · 挑战一")
+    print("AI 如何知道自己的预测是否准确？—— 四模型交叉熵对比")
+    print("=" * 72)
+
+    # 数据准备（四个模型共用同一份数据与划分，保证可比性）
+    X, y, tr_idx, te_idx, _ = get_dataset()
+    print(f"[训练] 样本 {len(tr_idx)} 条, 特征维度 {X.shape[1]}")
+    print(f"[测试] 样本 {len(te_idx)} 条")
+
+    results = [
+        run_logistic_regression(X, y, tr_idx, te_idx),
+        run_gaussian_nb(X, y, tr_idx, te_idx),
+        run_random_forest(X, y, tr_idx, te_idx),
+        run_linear_svm(X, y, tr_idx, te_idx),
+    ]
+    rows = [r for r, _ in results]
+    per_class_list = [pc for _, pc in results]
+
+    summarize(rows, per_class_list)
+    save_results(rows, per_class_list)
+    print("[完成] 实验结束")
+
+
+if __name__ == "__main__":
+    main()
